@@ -1,0 +1,18 @@
+go-mpeg4 — pure-Go MPEG-4 Part 2 (Visual) decoder (decoding only)
+Copyright (c) 2026 Oleksandr Zhabotynskyi
+
+This product includes software developed as a Go reimplementation of an
+MPEG-4 Part 2 / H.263 intra-frame decoder, ported from and with structural
+reference to:
+
+  * OpenCORE (PacketVideo) — the MPEG-4 / H.263 video decoder under
+    codecs_v2/video/m4v_h263/dec.
+    Copyright (C) 1998-2009 PacketVideo.
+    Licensed under the Apache License, Version 2.0 (see the LICENSE file in
+    this directory). Reference for the bitstream parsing, VLC tables, inverse
+    DCT, dequantization and DC/AC intra prediction.
+
+  * The ISO/IEC 14496-2 (MPEG-4 Visual) specification — the primary source of
+    the bitstream syntax and decoding processes.
+
+This package decodes only and cannot encode MPEG-4.
