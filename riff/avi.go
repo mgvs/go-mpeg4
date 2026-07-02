@@ -206,6 +206,87 @@ type chunkRef struct {
 	size uint32
 }
 
+// ExtractFrameWhere returns a video frame near `fraction` for which isKey(frame)
+// is true. It scans the movi chunks linearly and ignores idx1, whose keyframe
+// flags are unreliable for some codecs (e.g. Cinepak marks inter frames as
+// keyframes). The returned Sample is the raw chunk, self-contained for intra-only
+// codecs such as Cinepak.
+func ExtractFrameWhere(rs io.ReadSeeker, fraction float64, isKey func([]byte) bool) (*Video, error) {
+	var hdr [12]byte
+	if _, err := io.ReadFull(rs, hdr[:]); err != nil {
+		return nil, ErrNotAVI
+	}
+	if string(hdr[0:4]) != "RIFF" || string(hdr[8:12]) != "AVI " {
+		return nil, ErrNotAVI
+	}
+	v := &Video{}
+	streamIdx, curStream, videoStream := -1, -1, -1
+	var moviDataStart, moviSize int64
+	for moviDataStart == 0 {
+		fcc, size, err := readChunkHeader(rs)
+		if err != nil {
+			break
+		}
+		if fcc != "LIST" {
+			if err := skip(rs, int64(pad(size))); err != nil {
+				break
+			}
+			continue
+		}
+		listType, err := readFourCC(rs)
+		if err != nil {
+			return nil, err
+		}
+		bodyEnd := int64(size - 4)
+		switch listType {
+		case "hdrl":
+			if err := parseHdrl(rs, bodyEnd, v, &streamIdx, &curStream, &videoStream); err != nil {
+				return nil, err
+			}
+		case "movi":
+			if moviDataStart, err = rs.Seek(0, io.SeekCurrent); err != nil {
+				return nil, err
+			}
+			moviSize = bodyEnd
+		default:
+			if err := skip(rs, int64(pad(uint32(bodyEnd)))); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if moviDataStart <= 0 || moviSize <= 0 {
+		return nil, ErrNoSample
+	}
+	if _, err := rs.Seek(moviDataStart, io.SeekStart); err != nil {
+		return nil, err
+	}
+	chunks, err := collectVideoChunks(rs, moviSize, videoStream)
+	if err != nil || len(chunks) == 0 {
+		return nil, ErrNoSample
+	}
+	target := int(float64(len(chunks)) * fraction)
+	for _, order := range [2][2]int{{target, len(chunks)}, {0, target}} {
+		for i := order[0]; i < order[1] && i < len(chunks); i++ {
+			if i < 0 {
+				continue
+			}
+			data, derr := readChunkAt(rs, chunks[i])
+			if derr != nil {
+				continue
+			}
+			if isKey(data) {
+				v.Sample = data
+				return v, nil
+			}
+		}
+	}
+	if first, derr := readChunkAt(rs, chunks[0]); derr == nil {
+		v.Sample = first
+		return v, nil
+	}
+	return nil, ErrNoSample
+}
+
 // keyframeSample collects video chunk offsets in movi, then returns the bytes of
 // a keyframe (I-VOP) near `fraction`, prefixed with the VOL/VOS header from the
 // first chunk so the result is independently decodable.

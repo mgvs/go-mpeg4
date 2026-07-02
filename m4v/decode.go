@@ -16,14 +16,109 @@ func DecodeIVOP(r *bitstream.Reader, vol *VOL, vop *VOP) (*Frame, error) {
 	d.cb = make([]blkPred, vol.NMBPerRow*vol.NMBPerCol)
 	d.cr = make([]blkPred, vol.NMBPerRow*vol.NMBPerCol)
 
-	for mby := 0; mby < vol.NMBPerCol; mby++ {
-		for mbx := 0; mbx < vol.NMBPerRow; mbx++ {
-			if err := d.decodeMB(mbx, mby); err != nil {
-				return f, err // return partial frame on error
+	totalMB := vol.NMBPerRow * vol.NMBPerCol
+	// Resync markers (video packets) are present when resync_marker_disable == 0.
+	// Each packet after the first starts with a resync marker + video_packet_header
+	// that re-establishes the macroblock number and quant, and breaks DC/AC
+	// prediction (error resilience). Data-partitioned / reversible-VLC packets use
+	// a different layout we don't decode.
+	resync := vol.ErrorResDisable == 0 && vol.DataPartitioning == 0
+	mbNum := 0
+	for mbNum < totalMB {
+		mbx, mby := mbNum%vol.NMBPerRow, mbNum/vol.NMBPerRow
+		if err := d.decodeMB(mbx, mby); err != nil {
+			return f, err // return partial frame on error
+		}
+		mbNum++
+		// Video-packet boundary: a resync marker (≥16 zero bits + a 1) starts the
+		// next packet — no valid macroblock VLC begins with 16 zeros.
+		if resync && mbNum < totalMB && atResyncMarker(r) {
+			next, ok := d.readVideoPacketHeader(totalMB)
+			if !ok {
+				return f, nil // best-effort: return what decoded so far
 			}
+			mbNum = next
+			d.resetPrediction()
 		}
 	}
 	return f, nil
+}
+
+// atResyncMarker reports whether the reader is positioned at a video-packet
+// boundary: MPEG-4 stuffs a "0" then "1"s up to the next byte boundary
+// (next_resync_marker), after which the resync marker is 16 zero bits + a 1.
+func atResyncMarker(r *bitstream.Reader) bool {
+	// Stuffing fills 1..8 bits to the next byte boundary (a full byte when already
+	// aligned): a "0" followed by (pad-1) "1"s. Then the 16-zero resync marker + 1.
+	pad := 8 - r.BitPos()&7
+	need := pad + 17
+	if r.BitsLeft() < need {
+		return false
+	}
+	bits := r.PeekBits(need)
+	if bits>>17 != uint32((1<<(pad-1))-1) { // stuffing = 0 then (pad-1) ones
+		return false
+	}
+	return (bits>>1)&0xFFFF == 0 // the 16-bit resync marker is all zeros
+}
+
+// readVideoPacketHeader consumes the stuffing + resync marker + video_packet_header
+// and returns the macroblock number the next packet starts at.
+func (d *decoder) readVideoPacketHeader(totalMB int) (int, bool) {
+	r := d.r
+	r.Skip(8 - r.BitPos()&7)                     // skip stuffing (1..8 bits) to the byte-aligned marker
+	for r.BitsLeft() > 0 && r.PeekBits(1) == 0 { // skip the 16 resync-marker zeros
+		r.Skip(1)
+	}
+	if r.BitsLeft() < 1 {
+		return 0, false
+	}
+	r.Skip(1) // the terminating 1 bit of the resync marker
+	nbits := bitsForCount(totalMB)
+	if r.BitsLeft() < nbits+6 {
+		return 0, false
+	}
+	mbNum := int(r.ReadBits(nbits)) // macroblock_number
+	d.qp = int(r.ReadBits(5))       // quant_scale
+	if r.ReadBit() == 1 {           // header_extension_code
+		for r.BitsLeft() > 0 && r.ReadBit() == 1 { // modulo_time_base (1s then 0)
+		}
+		r.Skip(1)                         // marker_bit
+		r.ReadBits(d.vol.NbitsTimeIncRes) // vop_time_increment
+		r.Skip(1)                         // marker_bit
+		r.ReadBits(2)                     // vop_coding_type (I-VOP = 00)
+		r.ReadBits(3)                     // intra_dc_vlc_thr
+		if d.vol.Interlaced {
+			r.ReadBits(2) // top_field_first + alternate_vertical_scan
+		}
+	}
+	if mbNum < 0 || mbNum >= totalMB {
+		return 0, false
+	}
+	return mbNum, true
+}
+
+// resetPrediction breaks DC/AC intra prediction at a video-packet boundary by
+// marking every block unavailable (predictors fall back to the default).
+func (d *decoder) resetPrediction() {
+	for i := range d.luma {
+		d.luma[i].avail = false
+	}
+	for i := range d.cb {
+		d.cb[i].avail = false
+	}
+	for i := range d.cr {
+		d.cr[i].avail = false
+	}
+}
+
+// bitsForCount returns the number of bits to hold values 0..n-1.
+func bitsForCount(n int) int {
+	b := 1
+	for (1 << b) < n {
+		b++
+	}
+	return b
 }
 
 // blkPred stores per-8×8-block prediction data: dequantized DC and the quantized
